@@ -8,6 +8,7 @@ import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
 import com.adamratzman.spotify.SpotifyClientApi
 import com.adamratzman.spotify.models.Token
+import com.adamratzman.spotify.models.Track
 import com.adamratzman.spotify.spotifyClientApi
 import com.github.philippheuer.credentialmanager.domain.OAuth2Credential
 import com.github.twitch4j.TwitchClient
@@ -24,6 +25,11 @@ import dev.kord.core.Kord
 import dev.kord.gateway.Intent
 import dev.kord.gateway.PrivilegedIntent
 import handler.*
+import io.ktor.client.*
+import io.ktor.client.engine.cio.*
+import io.ktor.client.plugins.contentnegotiation.*
+import io.ktor.client.plugins.logging.*
+import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -44,9 +50,21 @@ import kotlin.time.Instant
 val logger: org.slf4j.Logger = LoggerFactory.getLogger("Bot")
 
 lateinit var spotifyClient: SpotifyClientApi
+var currentSpotifySong: Track? = null
 
 val json = Json {
     prettyPrint = true
+}
+
+val httpClient = HttpClient(CIO) {
+    install(Logging) {
+        logger = Logger.DEFAULT
+        level = LogLevel.NONE
+    }
+
+    install(ContentNegotiation) {
+        json()
+    }
 }
 
 val backgroundCoroutineScope = CoroutineScope(Dispatchers.IO)
@@ -97,7 +115,7 @@ suspend fun main() = try {
             }
             logger.info("Spotify client built successfully.")
 
-            startSpotifySongNameGetter()
+            startSpotifySongGetter()
 
             val twitchClient = setupTwitchBot(discordClient)
             onDispose {

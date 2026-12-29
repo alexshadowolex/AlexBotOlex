@@ -1,5 +1,7 @@
 
+import com.adamratzman.spotify.models.Track
 import dev.kord.common.entity.Snowflake
+import kotlinx.serialization.Serializable
 import java.io.OutputStream
 
 class MultiOutputStream(private vararg val streams: OutputStream) : OutputStream() {
@@ -52,3 +54,26 @@ fun String.addQuotationMarks() =
     } else {
         this
     }
+
+/**
+ * Simplified representation of Spotify's playback state response.
+ *
+ * This model only includes the playback status flag.
+ *
+ * @property is_playing indicates whether playback is currently active
+ */
+@Serializable
+data class SimplifiedSpotifyPlaybackResponse(
+    val is_playing: Boolean
+)
+
+/**
+ * Represents the result of a song request operation.
+ *
+ * @property track the resolved Spotify track, or null if resolution failed
+ * @property songRequestResultExplanation a human-readable explanation of the result
+ */
+data class SongRequestResult(
+    val track: Track?,
+    val songRequestResultExplanation: String
+)

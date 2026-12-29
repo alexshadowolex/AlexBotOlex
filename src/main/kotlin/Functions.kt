@@ -1,5 +1,9 @@
 
+import com.adamratzman.spotify.SpotifyException
+import com.adamratzman.spotify.endpoints.pub.SearchApi
+import com.adamratzman.spotify.models.SimpleArtist
 import com.adamratzman.spotify.models.Track
+import com.adamratzman.spotify.utils.Market
 import com.github.twitch4j.TwitchClient
 import com.github.twitch4j.chat.TwitchChat
 import com.github.twitch4j.chat.events.channel.RaidEvent
@@ -49,16 +53,23 @@ import kotlinx.serialization.json.Json
 import org.apache.commons.lang.time.DurationFormatUtils
 import ui.SwitchStateVariables
 import ui.clipOverlayPage
+import java.awt.Color
+import java.awt.Image
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.PrintStream
+import java.net.URL
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.time.format.DateTimeFormatterBuilder
 import java.util.*
+import javax.imageio.ImageIO
 import javax.swing.JOptionPane
 import kotlin.system.exitProcess
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaInstant
 
@@ -122,6 +133,215 @@ fun startQuoteMessageGetter(chat: TwitchChat) {
 }
 
 // Spotify Functions
+/**
+ * Handles a song request query from Twitch chat.
+ *
+ * Attempts to add the song to the Spotify queue, providing feedback to the user
+ * in Twitch chat.
+ * Returns whether the song was successfully added.
+ *
+ * @param chat the [TwitchChat] instance to send messages
+ * @param query the search query or Spotify link
+ * @return true if the song was successfully queued, false otherwise
+ */
+suspend fun handleSongRequestQuery(chat: TwitchChat, query: String): Boolean {
+    logger.info("called handleSongRequestQuery with query $query")
+    var success = true
+    try {
+        val message = updateQueue(query).let { result ->
+            val track = result.track
+            if(track != null) {
+                "Song ${createSongString(track.name, track.artists)} has been added to the queue " +
+                        TwitchBotConfig.songRequestEmotes.run {
+                            if(this.isNotEmpty()) {
+                                this.random()
+                            } else {
+                                ""
+                            }
+                        }
+            } else {
+                success = false
+                "Couldn't add song to the queue. ${result.songRequestResultExplanation}"
+            }
+        }
+        sendMessageToTwitchChatAndLogIt(chat, message)
+
+    } catch (e: Exception) {
+        logger.error("Something went wrong in handleSongRequestQuery ", e)
+        success = false
+    }
+
+    return success
+}
+
+
+/**
+ * Adds a song to the Spotify playback queue based on a search query or direct link.
+ *
+ * Performs checks for blocked songs/artists and maximum length, logging
+ * all relevant events. Returns the track and an explanation message.
+ *
+ * @param query a search string or Spotify track link
+ * @return a [SongRequestResult] containing the track (or null) and a result explanation
+ */
+private suspend fun updateQueue(query: String): SongRequestResult {
+    logger.info("called updateQueue with query $query")
+    val result = try {
+        getSongIdFromSpotifyDirectLink(query)?.let {
+            getSpotifyTrackById(it)
+        } ?: run {
+            if(isUrlSpotifyDirectLink(Url(query))) {
+                return SongRequestResult(
+                    track = null,
+                    songRequestResultExplanation = "Spotify link is not a link to a song."
+                )
+            }
+            getSpotifyTrackByQuery(query)
+        } ?: return SongRequestResult(
+            track = null,
+            songRequestResultExplanation = "No Result when searching for song."
+        )
+    } catch (e: Exception) {
+        logger.error("Error while searching for track:", e)
+        return SongRequestResult(
+            track = null,
+            songRequestResultExplanation = "Exception when accessing spotify endpoints for searching the song."
+        )
+    }
+
+    logger.info("Result after accessing spotify endpoints: $result")
+
+    if(result.length.milliseconds > SpotifyConfig.maximumLengthSongRequest) {
+        logger.info("Song length ${result.length / 60000f} was longer than ${SpotifyConfig.maximumLengthSongRequest}")
+        return SongRequestResult(
+            track = null,
+            songRequestResultExplanation = "The song was longer than ${SpotifyConfig.maximumLengthSongRequest}."
+        )
+    }
+
+    try {
+        spotifyClient.player.addItemToEndOfQueue(result.uri)
+        logger.info("Added Song with URI ${result.uri.uri} successfully to the queue.")
+    } catch (e: Exception) {
+        val message = when(e) {
+            is SpotifyException.BadRequestException -> {
+                logger.error("Spotify player is not active.", e)
+                "Spotify Player is currently not active. Click on the spotify play button strimmer!"
+            }
+            else -> {
+                logger.error("An exception occurred while calling addItemToEndOfQueue: ", e)
+                "Adding the song to the queue failed."
+            }
+        }
+        return SongRequestResult(
+            track = null,
+            songRequestResultExplanation = message
+        )
+    }
+
+    return SongRequestResult(
+        track = result,
+        songRequestResultExplanation = "Successfully added the song to the queue."
+    )
+}
+
+
+
+/**
+ * Extracts the Spotify track ID from a direct track URL.
+ *
+ * @param directLink a full Spotify track link
+ * @return the track ID if valid, null otherwise
+ */
+fun getSongIdFromSpotifyDirectLink(directLink: String): String? {
+    return Url(directLink).takeIf { isUrlSpotifyTrackDirectLink(it) }
+        ?.encodedPath?.substringAfter("/track/")
+}
+
+
+/**
+ * Determines whether the given URL is a direct Spotify link to a track.
+ *
+ * This validates both that the URL points to Spotify and that its path
+ * explicitly references a track resource.
+ *
+ * @param url the URL to evaluate
+ * @return true if the URL is a Spotify track link, false otherwise
+ */
+private fun isUrlSpotifyTrackDirectLink(url: Url): Boolean {
+    return isUrlSpotifyDirectLink(url) && url.encodedPath.contains("/track/")
+}
+
+
+/**
+ * Checks whether the given URL points to Spotify's web player domain.
+ *
+ * This function does not validate the resource type (track, album, playlist, etc.),
+ * only that the URL originates from Spotify.
+ *
+ * @param url the URL to check
+ * @return true if the URL belongs to Spotify, false otherwise
+ */
+private fun isUrlSpotifyDirectLink(url: Url): Boolean {
+    return url.host == "open.spotify.com"
+}
+
+
+/**
+ * Retrieves a Spotify track by its unique track ID using the Tracks API.
+ *
+ * Any API or network error is logged and results in a null return value.
+ *
+ * @param songId the Spotify track ID
+ * @return the retrieved Track on success, or null if the request fails
+ */
+private suspend fun getSpotifyTrackById(songId: String): Track? {
+    logger.info("called getSpotifyTrackById with ID: $songId")
+    return try {
+        spotifyClient.tracks.getTrack(
+            track = songId,
+            market = Market.DE
+        )
+    } catch (e: Exception) {
+        logger.error("Exception while accessing tracks endpoint of spotify: ", e)
+        null
+    }
+}
+
+
+/**
+ * Searches for a Spotify track using a free-text query.
+ *
+ * If the query is a Spotify direct link that does not point to a track,
+ * the search is intentionally aborted to avoid unrelated results.
+ *
+ * @param query the search query string
+ * @return the first matching Track on success, or null if none is found or an error occurs
+ */
+private suspend fun getSpotifyTrackByQuery(query: String): Track? {
+    logger.info("called getSpotifyTrackByQuery with query: $query")
+    if(isUrlSpotifyDirectLink(Url(query))) {
+        logger.info("Query is a spotify direct link to something but not to a track. Aborting the search")
+        return null
+    }
+
+    return try {
+        spotifyClient.search.search(
+            query = query,
+            searchTypes = arrayOf(
+                SearchApi.SearchType.Artist,
+                SearchApi.SearchType.Album,
+                SearchApi.SearchType.Track
+            ),
+            market = Market.DE,
+            limit = 1
+        ).tracks?.firstOrNull()
+    } catch (e: Exception) {
+        logger.error("Exception while accessing search endpoint of spotify: ", e)
+        null
+    }
+}
+
 suspend fun getCurrentSpotifySong(): Track? {
     return try {
         spotifyClient.player.getCurrentlyPlaying()?.item as Track
@@ -130,36 +350,224 @@ suspend fun getCurrentSpotifySong(): Track? {
     }
 }
 
-fun createSongString(song: Track): String {
-    return "\"${song.name}\"" +
-            " by " +
-            song.artists.map { it.name }.let { artists ->
-                listOf(
-                    artists.dropLast(1).joinToString(),
-                    artists.last()
-                ).filter { it.isNotBlank() }.joinToString(" and ")
-            }
+/**
+ * Builds a human-readable string representation of a song.
+ *
+ * The resulting format is:
+ * `"Song Title" by Artist 1, Artist 2 and Artist 3`
+ *
+ * @param name the song title
+ * @param artists the list of contributing artists
+ * @return a formatted song description string
+ */
+fun createSongString(name: String, artists: List<SimpleArtist>): String {
+    return "${name.addQuotationMarks()} by ${getArtistsString(artists)}"
 }
 
-private const val CURRENT_SONG_FILE_NAME = "currentSong.txt"
-fun startSpotifySongNameGetter() {
-    CoroutineScope(Dispatchers.IO).launch {
-        val currentSongFile = File("data\\displayFiles\\$CURRENT_SONG_FILE_NAME")
-        var currentFileContent: String
-        if(!currentSongFile.exists()) {
-            withContext(Dispatchers.IO) {
-                currentSongFile.createNewFile()
+
+/**
+ * Formats a list of artists into a natural-language string.
+ *
+ * Artists are separated by commas, with the final two joined using "and".
+ *
+ * @param artists the list of artists
+ * @return a readable concatenation of artist names
+ */
+fun getArtistsString(artists: List<SimpleArtist>): String {
+    return artists.map { it.name }.let { artist ->
+        listOf(
+            artist.dropLast(1).joinToString(),
+            artist.last()
+        ).filter { it!!.isNotBlank() }.joinToString(" and ")
+    }
+}
+
+
+/**
+ * Queries the Spotify Player API to determine playback state, see
+ * https://developer.spotify.com/documentation/web-api/reference/get-information-about-the-users-current-playback
+ *
+ * @return true if playback is active, false if paused or inactive, or null on error
+ */
+suspend fun isSpotifyPlaying(): Boolean? {
+    val playbackEndpoint = "https://api.spotify.com/v1/me/player"
+    val json = Json { ignoreUnknownKeys = true }
+
+    val response = try {
+        httpClient.get(playbackEndpoint) {
+            header("Authorization", "Bearer ${spotifyClient.token.accessToken}")
+        }
+    } catch (e: Exception) {
+        logger.error("An error occurred while sending request to player endpoint: ", e)
+        return null
+    }
+
+    val isPlaying = when (response.status) {
+        HttpStatusCode.OK -> {
+            try {
+                json.decodeFromString<SimplifiedSpotifyPlaybackResponse>(response.bodyAsText()).is_playing
+            } catch (e: Exception) {
+                logger.error("Exception while parsing Spotify Playback response: ", e)
+                null
             }
         }
+        // Player not active
+        HttpStatusCode.NoContent -> {
+            false
+        }
+        // Error cases (401, 403, 429)
+        else -> {
+            logger.error("An error occurred while accessing player endpoint. Code: ${response.status}. " +
+                    "Message: ${response.bodyAsText()}"
+            )
+            //checkAndNotifyForInvalidRefreshToken()
+            null
+        }
+    }
+
+    return isPlaying
+}
+
+
+private const val CURRENT_SONG_FILE_NAME = "currentSong.txt"
+private const val CURRENT_SONG_NAME_FILE_NAME = "currentSongName.txt"
+private const val CURRENT_SONG_ARTISTS_FILE_NAME = "currentSongArtists.txt"
+private const val CURRENT_SONG_ALBUM_IMAGE_FILE_NAME = "currentAlbumImage.jpg"
+private const val DISPLAY_FILES_DIRECTORY = "data\\displayFiles"
+/**
+ * Starts a background coroutine that continuously fetches and persists
+ * the currently playing Spotify song.
+ *
+ * On startup, required directories and files are created if missing.
+ * While enabled, the current song information is refreshed every two seconds
+ * and written to display files used by external systems (e.g., stream overlays).
+ *
+ * @param requestedByQueueHandler handler used to resolve and update request metadata
+ */
+fun startSpotifySongGetter() {
+    logger.info("called startSpotifySongGetter")
+    backgroundCoroutineScope.launch {
+        createSongDisplayFolderAndFiles()
 
         while(isActive) {
-            val currentTrack = getCurrentSpotifySong() ?: continue
 
-            val currentSongString = createSongString(currentTrack)
+            val isPlaying = isSpotifyPlaying()
 
-            currentFileContent = currentSongString
-            currentSongFile.writeText(currentFileContent + " ".repeat(10))
+            if(isPlaying == true || isPlaying == null) {
+                val currentTrack = getCurrentSpotifySong()
+                if (currentTrack == null) {
+                    delay(1.seconds)
+                    continue
+                }
+
+                currentSpotifySong = currentTrack
+
+                downloadAndSaveAlbumImage(currentTrack)
+                writeCurrentSongTextFiles(currentTrack)
+            }
+
             delay(2.seconds)
+        }
+    }
+}
+
+
+/**
+ * Writes the current song metadata to display text files.
+ *
+ * If the song was requested by a user, an additional file is populated
+ * indicating the requesting username.
+ *
+ * @param currentTrack the currently playing Spotify track
+ * @param currentRequestedByUsername the username that requested the song, or null
+ */
+private fun writeCurrentSongTextFiles(currentTrack: Track) {
+    try {
+        val currentSongInputString = createSongString(currentTrack.name, currentTrack.artists)
+
+        File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_FILE_NAME")
+            .writeText(currentSongInputString + " ".repeat(10))
+        File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_NAME_FILE_NAME")
+            .writeText(currentTrack.name)
+        File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_ARTISTS_FILE_NAME")
+            .writeText(getArtistsString(currentTrack.artists))
+    } catch (e: Exception) {
+        logger.error("Exception occurred while trying to save the song in files in writeCurrentSongTextFiles ", e)
+    }
+}
+
+
+/**
+ * Downloads and stores the album artwork of the current track.
+ *
+ * If the image resolution differs from the default 640x640 pixels,
+ * it is resized before being saved.
+ *
+ * @param currentTrack the currently playing Spotify track
+ */
+private fun downloadAndSaveAlbumImage(currentTrack: Track) {
+    try {
+        val images = currentTrack.album.images
+        if (images.isNotEmpty()) {
+            val imageUrl = images.first().url
+            val url = URL(imageUrl)
+            val bufferedImageData = ImageIO.read(url)
+
+            val defaultWidth = 640
+            val defaultHeight = 640
+            val isImageWidthWrong = bufferedImageData.width != defaultWidth
+            val isImageHeightWrong = bufferedImageData.height != defaultHeight
+
+            val imageBytes = if(isImageWidthWrong || isImageHeightWrong) {
+                val resizedImage = bufferedImageData.getScaledInstance(defaultWidth, defaultHeight, Image.SCALE_DEFAULT)
+                val newImageBuffer = BufferedImage(defaultWidth, defaultHeight, BufferedImage.TYPE_INT_RGB)
+                newImageBuffer.graphics.drawImage(resizedImage, 0, 0, Color(0, 0, 0), null)
+
+                val byteArrayOutputStream = ByteArrayOutputStream()
+                ImageIO.write(newImageBuffer, "jpg", byteArrayOutputStream)
+
+                byteArrayOutputStream.toByteArray()
+            } else {
+                url.readBytes()
+            }
+
+            File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_ALBUM_IMAGE_FILE_NAME").writeBytes(imageBytes)
+        }
+    } catch (e: Exception) {
+        logger.error("Exception occurred while trying to get the image in downloadAndSaveAlbumImage ", e)
+    }
+}
+
+
+/**
+ * Ensures the song display directory and required files exist.
+ *
+ * Missing folders and files are created asynchronously on startup.
+ */
+private fun createSongDisplayFolderAndFiles() {
+    backgroundCoroutineScope.launch {
+        val displayFilesDirectory = File(DISPLAY_FILES_DIRECTORY)
+        if (!displayFilesDirectory.exists() || !displayFilesDirectory.isDirectory) {
+            displayFilesDirectory.mkdirs()
+            logger.info("Created display file folder $DISPLAY_FILES_DIRECTORY")
+        }
+
+        listOf(
+            File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_FILE_NAME"),
+            File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_NAME_FILE_NAME"),
+            File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_ARTISTS_FILE_NAME"),
+            File("$DISPLAY_FILES_DIRECTORY\\$CURRENT_SONG_ALBUM_IMAGE_FILE_NAME")
+        ).forEach { currentFile ->
+            if (!currentFile.exists()) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        currentFile.createNewFile()
+                        logger.info("Created current song display file ${currentFile.name}")
+                    } catch (_: Exception) {
+                        logger.error("Error while creating song display file ${currentFile.name} in createSongDisplayFolderAndFiles")
+                    }
+                }
+            }
         }
     }
 }

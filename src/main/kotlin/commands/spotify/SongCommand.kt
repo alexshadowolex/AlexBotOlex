@@ -22,7 +22,7 @@ val songCommand: Command = Command(
         val message = if(currentSong == null) {
             "No Song playing right now!"
         } else {
-            createSongString(currentSong) + " --> ${currentSong.externalUrls.spotify}"
+            createSongString(currentSong.name, currentSong.artists) + " --> ${currentSong.externalUrls.spotify}"
         }
 
         sendMessageToTwitchChatAndLogIt(
